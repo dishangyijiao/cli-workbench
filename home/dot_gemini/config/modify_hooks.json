@@ -1,0 +1,17 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- /* Manage the terminal-bell Stop hook for Antigravity CLI without clobbering local hooks. */ -}}
+{{- $raw := .chezmoi.stdin | trim -}}
+{{- $original := dict -}}
+{{- if ne $raw "" -}}
+{{-   $original = $raw | fromJson -}}
+{{- end -}}
+{{- $bell := dict "Stop" (list (dict "type" "command" "command" "cat >/dev/null 2>&1; t=; [ -n \"$TMUX_PANE\" ] && t=$(tmux display -p -t \"$TMUX_PANE\" \"#{pane_tty}\" 2>/dev/null); printf '\\a' > \"${t:-/dev/tty}\" 2>/dev/null; printf '{\"decision\":\"stop\"}'" "timeout" 5)) -}}
+{{- $updated := dict "terminal-bell" $bell -}}
+{{- if ne $raw "" -}}
+{{-   $updated = $raw | fromJson | setValueAtPath "terminal-bell" $bell -}}
+{{- end -}}
+{{- if and (ne $raw "") (eq ($original | toJson) ($updated | toJson)) -}}
+{{ .chezmoi.stdin }}
+{{- else -}}
+{{ $updated | toPrettyJson }}
+{{- end -}}
