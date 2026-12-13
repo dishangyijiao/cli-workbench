@@ -62,6 +62,11 @@ refute "it writes no file" grep -Eq '\$\.fs\.(write|remove|rename|mkdir)' "$B/re
 assert "a window polling while another one sends is tested" grep -q "while another one is still sending" "$B/register.test.ts"
 assert "an unreadable row keeping what was known is tested" grep -q "no readable state forgets nothing" "$B/register.test.ts"
 assert "a notifier that throws is tested" grep -q "a notification that throws gives its session back" "$B/register.test.ts"
+assert "each session uses its own store key" grep -q '\$\.store\.keys()' "$B/register.ts"
+assert "gone sessions and failed claims delete their key" grep -q '\$\.store\.delete(' "$B/register.ts"
+assert "concurrent give-back isolation is tested" grep -q "does not overwrite another session recorded concurrently" "$B/register.test.ts"
+assert "failed give-back lease expiry is tested" grep -q "give-back also fails expires and is retried" "$B/register.test.ts"
+assert "abandoned pending claim expiry is tested" grep -q "pending claim left behind by a closed window expires" "$B/register.test.ts"
 
 echo "reply-polish: a wide table is narrowed and wrapped, and becomes a list only when no column fits"
 R=$M/reply-polish/hooks

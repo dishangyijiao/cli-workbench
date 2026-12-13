@@ -15,6 +15,9 @@ type World = {
   tailFails?: boolean
   sent?: () => boolean
   store?: Record<string, unknown>
+  onStoreGet?: (key: string, store: Record<string, unknown>) => void
+  failStoreDelete?: () => boolean
+  failStoreSet?: (key: string) => boolean
   throwOnce?: boolean // the first notification throws instead of answering
   whileSending?: () => Promise<void> // runs while a notification is being sent: another window can poll meanwhile
 }
@@ -34,8 +37,28 @@ const limitLine = (text: string) => JSON.stringify({ type: 'assistant', isApiErr
 const world = (on: On, w: World) => {
   const seen = { runs: [] as (readonly string[])[], notes: [] as { text: string; title?: string }[], told: [] as string[] }
   let threw = false
+  const store: Record<string, unknown> = { ...(w.store ?? {}) }
   mock.env(on, { HOME })
-  mock.store(on, w.store ?? {})
+  if (w.onStoreGet || w.failStoreDelete || w.failStoreSet) {
+    on('store.get', (_$, e) => {
+      const value = Object.prototype.hasOwnProperty.call(store, e.key) ? structuredClone(store[e.key]) : undefined
+      w.onStoreGet?.(e.key, store)
+      return { value }
+    })
+    on('store.set', (_$, e) => {
+      if (w.failStoreSet?.(e.key)) throw new Error('store.set failed')
+      store[e.key] = structuredClone(e.value)
+      return { value: undefined }
+    })
+    on('store.delete', (_$, e) => {
+      if (w.failStoreDelete?.()) throw new Error('store.delete failed')
+      delete store[e.key]
+      return { value: undefined }
+    })
+    on('store.keys', () => ({ value: Object.keys(store) }))
+  } else {
+    mock.store(on, store)
+  }
   const clock: MockClock = mock.clock(on)
   on('process.run', (_$, e) => {
     seen.runs.push(e.argv)
@@ -62,7 +85,7 @@ const world = (on: On, w: World) => {
     return { value: (w.sent?.() ?? true) ? { isSent: true as const, channel: 'ghostty' as const } : { isSent: false as const, reason: 'no-surface' as const } }
   })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  return { ...seen, clock }
+  return { ...seen, clock, store }
 }
 
 const start = async ($: Engine, clock: MockClock) => {
@@ -188,9 +211,11 @@ test('with nobody to tell, nothing is remembered: the next poll tries again', as
 })
 
 test('a session another window already announced is not announced again', async ($, on) => {
-  const seen = world(on, { rows: () => [bg('a1', 'blocked', 'job')], store: { notified: { a1: 'blocked' } } })
+  const seen = world(on, { rows: () => [bg('a1', 'blocked', 'job')], store: { 'notified:a1': { state: 'blocked' } } })
 
   await start($, seen.clock)
+  await seen.clock.advance(POLL_MS)
+  await seen.clock.advance(POLL_MS)
 
   expect(seen.notes).toEqual([])
 })
@@ -260,4 +285,99 @@ test('a notification that throws gives its session back and does not hold up the
   await seen.clock.advance(POLL_MS)
 
   expect(seen.told).toEqual(['two is blocked', 'one is blocked'])
+})
+
+test('giving back a failed claim does not overwrite another session recorded concurrently', async ($, on) => {
+  let rows: Row[] = [bg('a1', 'blocked', 'one')]
+  let sent = false
+  let injected = false
+  const seen = world(on, {
+    rows: () => rows,
+    sent: () => sent,
+    onStoreGet: (key, store) => {
+      // Simulate another window recording b2 right between giveBack's read and write for a1.
+      if (!injected && seen.notes.length === 1 && (key === 'notified' || key === 'notified:a1')) {
+        injected = true
+        if (key === 'notified') {
+          const cur = (store.notified as Record<string, string> | undefined) ?? {}
+          store.notified = { ...cur, b2: 'blocked' }
+        } else {
+          store['notified:b2'] = { state: 'blocked' }
+        }
+      }
+    },
+  })
+
+  await start($, seen.clock)
+  rows = [bg('a1', 'blocked', 'one'), bg('b2', 'blocked', 'two')]
+  sent = true
+  await seen.clock.advance(POLL_MS)
+
+  expect(seen.told).toEqual(['one is blocked', 'one is blocked'])
+})
+
+test('a claim whose give-back also fails expires and is retried on a later poll', async ($, on) => {
+  let failWrite = false
+  let sent = false
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'job')],
+    sent: () => sent,
+    whileSending: async () => {
+      if (!sent) failWrite = true
+    },
+    failStoreDelete: () => failWrite,
+    failStoreSet: () => failWrite,
+  })
+
+  await start($, seen.clock)
+  expect(seen.told).toEqual(['job is blocked'])
+  // The store recovers and a terminal attaches; once the pending lease expires, the stop is retried.
+  failWrite = false
+  sent = true
+  await seen.clock.advance(POLL_MS)
+  await seen.clock.advance(POLL_MS)
+
+  expect(seen.notes).toHaveLength(2)
+  // Once confirmed, later polls stay quiet.
+  await seen.clock.advance(POLL_MS)
+  await seen.clock.advance(POLL_MS)
+  expect(seen.notes).toHaveLength(2)
+})
+
+test('a pending claim left behind by a closed window expires and is retried', async ($, on) => {
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'job')],
+    store: { 'notified:a1': { state: 'blocked', until: 90_000 } },
+  })
+
+  // Still inside the lease window: another window is assumed to be sending.
+  await start($, seen.clock)
+  expect(seen.notes).toEqual([])
+
+  // Past the lease window: the abandoned claim expires and this poll announces it once.
+  await seen.clock.advance(POLL_MS)
+  await seen.clock.advance(POLL_MS)
+  expect(seen.notes.map(n => n.text)).toEqual(['job is blocked'])
+
+  // After confirmation, further polls do not announce again.
+  await seen.clock.advance(POLL_MS)
+  await seen.clock.advance(POLL_MS)
+  expect(seen.notes).toHaveLength(1)
+})
+
+test('gone sessions delete their own store keys without touching unrelated keys', async ($, on) => {
+  let rows: Row[] = [bg('a1', 'blocked', 'job')]
+  const seen = world(on, {
+    rows: () => rows,
+    store: { other: 'keep' },
+    onStoreGet: () => {},
+  })
+
+  await start($, seen.clock)
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked' })
+
+  rows = []
+  await seen.clock.advance(POLL_MS)
+  expect(seen.store['notified:a1']).toBeUndefined()
+  expect(seen.store.other).toBe('keep')
 })

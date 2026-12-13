@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `blocked-notify` now stores one `$.store` key per session (`notified:<id>`, cleaned up via `$.store.keys` and `$.store.delete`) with a 90-second pending lease (`$.clock.now`) that is confirmed after delivery. Giving back a failed claim no longer overwrites another session recorded concurrently by another window, and a claim left behind when `giveBack` fails or a window closes expires and is retried on a later poll. Tested in `home/dot_claude/workbench-mods/blocked-notify/hooks/register.test.ts` and `tests/mods.test.sh`.
 - On Arch Linux and Omarchy, `pacman -S zsh-syntax-highlighting` installs the plugin under `/usr/share/zsh/plugins/zsh-syntax-highlighting`, which `home/dot_zshrc` did not search, so highlighting never loaded. That directory is now in the search list. Tested in `tests/highlighting.test.sh`, which runs the rendered `.zshrc` against a fake `/usr/share` root.
 
 ### Changed
