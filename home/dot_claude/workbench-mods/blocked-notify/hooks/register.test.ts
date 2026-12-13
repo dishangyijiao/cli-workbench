@@ -15,7 +15,8 @@ type World = {
   tailFails?: boolean
   sent?: () => boolean
   store?: Record<string, unknown>
-  onStoreGet?: (key: string, store: Record<string, unknown>) => void
+  versioned?: boolean // simulate Claude Code >= 2.1.333 versioned CAS store
+  onStoreGet?: (key: string, store: Record<string, unknown>, versions: Record<string, number>) => void
   failStoreDelete?: () => boolean
   failStoreSet?: (key: string) => boolean
   throwOnce?: boolean // the first notification throws instead of answering
@@ -38,20 +39,38 @@ const world = (on: On, w: World) => {
   const seen = { runs: [] as (readonly string[])[], notes: [] as { text: string; title?: string }[], told: [] as string[] }
   let threw = false
   const store: Record<string, unknown> = { ...(w.store ?? {}) }
+  const versions: Record<string, number> = {}
+  const lastReadVersion: Record<string, number> = {}
+  for (const k of Object.keys(store)) versions[k] = 1
   mock.env(on, { HOME })
-  if (w.onStoreGet || w.failStoreDelete || w.failStoreSet) {
+  if (w.versioned || w.onStoreGet || w.failStoreDelete || w.failStoreSet) {
     on('store.get', (_$, e) => {
-      const value = Object.prototype.hasOwnProperty.call(store, e.key) ? structuredClone(store[e.key]) : undefined
-      w.onStoreGet?.(e.key, store)
-      return { value }
+      const has = Object.prototype.hasOwnProperty.call(store, e.key)
+      const value = has ? structuredClone(store[e.key]) : undefined
+      const version = versions[e.key] ?? 0
+      lastReadVersion[e.key] = version
+      w.onStoreGet?.(e.key, store, versions)
+      return { value: w.versioned ? { value, version } : value }
     })
     on('store.set', (_$, e) => {
       if (w.failStoreSet?.(e.key)) throw new Error('store.set failed')
+      if (w.versioned) {
+        const expected = (e as { ifVersion?: number }).ifVersion ?? lastReadVersion[e.key]
+        const current = versions[e.key] ?? 0
+        if (expected !== undefined && expected !== current) throw new Error('CAS version mismatch')
+        versions[e.key] = current + 1
+      }
       store[e.key] = structuredClone(e.value)
       return { value: undefined }
     })
     on('store.delete', (_$, e) => {
       if (w.failStoreDelete?.()) throw new Error('store.delete failed')
+      if (w.versioned) {
+        const expected = (e as { ifVersion?: number }).ifVersion ?? lastReadVersion[e.key]
+        const current = versions[e.key] ?? 0
+        if (expected !== undefined && expected !== current) throw new Error('CAS version mismatch')
+        versions[e.key] = current + 1
+      }
       delete store[e.key]
       return { value: undefined }
     })
@@ -380,4 +399,151 @@ test('gone sessions delete their own store keys without touching unrelated keys'
   await seen.clock.advance(POLL_MS)
   expect(seen.store['notified:a1']).toBeUndefined()
   expect(seen.store.other).toBe('keep')
+})
+
+test('legacy notified map is migrated into per-session keys without re-announcing and then deleted', async ($, on) => {
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'job')],
+    store: { notified: { a1: 'blocked', gone: 'blocked' } },
+    onStoreGet: () => {},
+  })
+
+  await start($, seen.clock)
+  await seen.clock.advance(POLL_MS)
+
+  expect(seen.notes).toEqual([])
+  expect(seen.store.notified).toBeUndefined()
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked' })
+  expect(seen.store['notified:gone']).toBeUndefined()
+})
+
+test('versioned CAS store rejects a concurrent claim conflict and skips duplicate notification', async ($, on) => {
+  let raced = false
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'job')],
+    versioned: true,
+    onStoreGet: (key, store, versions) => {
+      // Simulate another window winning the claim between this window's get(version=0) and set(ifVersion=0).
+      if (!raced && key === 'notified:a1') {
+        raced = true
+        store['notified:a1'] = { state: 'blocked', until: 90_000 }
+        versions['notified:a1'] = 1
+      }
+    },
+  })
+
+  await start($, seen.clock)
+
+  expect(seen.notes).toEqual([])
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 90_000 })
+})
+
+test('versioned CAS store prevents confirm from clobbering a newer claim for the same session', async ($, on) => {
+  let overwritten = false
+  let sharedStore: Record<string, unknown> = {}
+  let sharedVersions: Record<string, number> = {}
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'job')],
+    versioned: true,
+    sent: () => true,
+    onStoreGet: (_key, store, versions) => {
+      sharedStore = store
+      sharedVersions = versions
+    },
+    whileSending: async () => {
+      if (overwritten) return
+      overwritten = true
+      sharedStore['notified:a1'] = { state: 'blocked', until: 120_000 }
+      sharedVersions['notified:a1'] = (sharedVersions['notified:a1'] ?? 0) + 1
+    },
+  })
+
+  await start($, seen.clock)
+
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 120_000 })
+})
+
+test('versioned CAS store prevents giveBack from clobbering a newer claim for the same session', async ($, on) => {
+  let overwritten = false
+  let sharedStore: Record<string, unknown> = {}
+  let sharedVersions: Record<string, number> = {}
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'job')],
+    versioned: true,
+    sent: () => false,
+    onStoreGet: (_key, store, versions) => {
+      sharedStore = store
+      sharedVersions = versions
+    },
+    whileSending: async () => {
+      if (overwritten) return
+      overwritten = true
+      sharedStore['notified:a1'] = { state: 'blocked', until: 120_000 }
+      sharedVersions['notified:a1'] = (sharedVersions['notified:a1'] ?? 0) + 1
+    },
+  })
+
+  await start($, seen.clock)
+
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 120_000 })
+})
+
+test('pending lease boundary: now === until - 1 stays covered, now === until expires and retries', async ($, on) => {
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'one'), bg('b2', 'blocked', 'two')],
+    store: {
+      'notified:a1': { state: 'blocked', until: POLL_MS + 1 },
+      'notified:b2': { state: 'blocked', until: POLL_MS },
+    },
+  })
+
+  await start($, seen.clock)
+  expect(seen.notes).toEqual([])
+
+  await seen.clock.advance(POLL_MS)
+  expect(seen.notes.map(n => n.text)).toEqual(['two is blocked'])
+})
+
+test('malformed store entries (NaN until, non-object, missing state) are ignored and announced', async ($, on) => {
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'one'), bg('b2', 'blocked', 'two'), bg('c3', 'blocked', 'three')],
+    store: {
+      'notified:a1': { state: 'blocked', until: Number.NaN },
+      'notified:b2': 'bad',
+      'notified:c3': { until: 999_999 },
+    },
+  })
+
+  await start($, seen.clock)
+
+  expect(seen.notes.map(n => n.text).sort()).toEqual(['one is blocked', 'three is blocked', 'two is blocked'])
+})
+
+test('an overlapping timer tick while a poll is in flight is skipped until the poll finishes', async ($, on) => {
+  let release: (() => void) | undefined
+  let entered = false
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'job')],
+    whileSending: () => {
+      if (entered) return Promise.resolve()
+      entered = true
+      return new Promise<void>(resolve => {
+        release = resolve
+      })
+    },
+  })
+
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true } as never)
+  await seen.clock.advance(0)
+  expect(seen.runs.filter(a => a[0] === 'claude')).toHaveLength(1)
+
+  // Tick fires while the first poll is suspended inside ui.notify: guard skips it.
+  await seen.clock.advance(POLL_MS)
+  expect(seen.runs.filter(a => a[0] === 'claude')).toHaveLength(1)
+
+  // Release the first poll and confirm the next tick runs normally.
+  release?.()
+  await seen.clock.settle()
+  await seen.clock.advance(POLL_MS)
+  expect(seen.runs.filter(a => a[0] === 'claude')).toHaveLength(2)
 })

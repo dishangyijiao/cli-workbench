@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- `blocked-notify` now stores one `$.store` key per session (`notified:<id>`, cleaned up via `$.store.keys` and `$.store.delete`) with a 90-second pending lease (`$.clock.now`) that is confirmed after delivery. Giving back a failed claim no longer overwrites another session recorded concurrently by another window, and a claim left behind when `giveBack` fails or a window closes expires and is retried on a later poll. Tested in `home/dot_claude/workbench-mods/blocked-notify/hooks/register.test.ts` and `tests/mods.test.sh`.
+- `blocked-notify` now stores one `$.store` key per session (`notified:<id>`, migrating and removing any legacy `notified` map, and cleaning up vanished/active sessions via `$.store.keys` and `$.store.delete`) with a pending lease (`1.5 * POLL_MS`, 90s) confirmed after delivery, an in-flight poll overlap guard, and feature-detected store CAS (`isVersioned` / `ifVersion` on Claude Code >= 2.1.333, falling back cleanly on <= 2.1.332). Giving back a failed claim no longer overwrites other sessions, and claims left behind when `giveBack` fails or a window closes expire and retry (at-least-once delivery if a window crashes between `ui.notify` and `confirm`). Tested in `home/dot_claude/workbench-mods/blocked-notify/hooks/register.test.ts` and `tests/mods.test.sh`.
 - On Arch Linux and Omarchy, `pacman -S zsh-syntax-highlighting` installs the plugin under `/usr/share/zsh/plugins/zsh-syntax-highlighting`, which `home/dot_zshrc` did not search, so highlighting never loaded. That directory is now in the search list. Tested in `tests/highlighting.test.sh`, which runs the rendered `.zshrc` against a fake `/usr/share` root.
 
 ### Changed

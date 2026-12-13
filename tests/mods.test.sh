@@ -67,6 +67,11 @@ assert "gone sessions and failed claims delete their key" grep -q '\$\.store\.de
 assert "concurrent give-back isolation is tested" grep -q "does not overwrite another session recorded concurrently" "$B/register.test.ts"
 assert "failed give-back lease expiry is tested" grep -q "give-back also fails expires and is retried" "$B/register.test.ts"
 assert "abandoned pending claim expiry is tested" grep -q "pending claim left behind by a closed window expires" "$B/register.test.ts"
+assert "legacy notified key migration is tested" grep -q "legacy notified map is migrated" "$B/register.test.ts"
+assert "versioned CAS store conflict handling is tested" grep -q "versioned CAS store rejects a concurrent claim conflict" "$B/register.test.ts"
+assert "exact lease expiry boundary is tested" grep -q "pending lease boundary" "$B/register.test.ts"
+assert "malformed store entries are tested" grep -q "malformed store entries" "$B/register.test.ts"
+assert "overlapping poll guard is tested" grep -q "overlapping timer tick while a poll is in flight is skipped" "$B/register.test.ts"
 
 echo "reply-polish: a wide table is narrowed and wrapped, and becomes a list only when no column fits"
 R=$M/reply-polish/hooks
