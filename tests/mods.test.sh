@@ -62,6 +62,18 @@ refute "it writes no file" grep -Eq '\$\.fs\.(write|remove|rename|mkdir)' "$B/re
 assert "a window polling while another one sends is tested" grep -q "while another one is still sending" "$B/register.test.ts"
 assert "an unreadable row keeping what was known is tested" grep -q "no readable state forgets nothing" "$B/register.test.ts"
 assert "a notifier that throws is tested" grep -q "a notification that throws gives its session back" "$B/register.test.ts"
+assert "each session uses its own store key" grep -q '\$\.store\.keys()' "$B/register.ts"
+assert "gone sessions and failed claims delete their key" grep -q '\$\.store\.delete(' "$B/register.ts"
+assert "concurrent give-back isolation is tested" grep -q "does not overwrite another session recorded concurrently" "$B/register.test.ts"
+assert "failed give-back lease expiry is tested" grep -q "give-back also fails expires and is retried" "$B/register.test.ts"
+assert "abandoned pending claim expiry is tested" grep -q "pending claim left behind by a closed window expires" "$B/register.test.ts"
+assert "legacy notified key migration is tested" grep -q "legacy notified map is migrated" "$B/register.test.ts"
+assert "versioned CAS store conflict handling is tested" grep -q "versioned CAS store rejects a concurrent claim conflict" "$B/register.test.ts"
+assert "exact lease expiry boundary is tested" grep -q "pending lease boundary" "$B/register.test.ts"
+assert "malformed store entries are tested" grep -q "malformed store entries" "$B/register.test.ts"
+assert "overlapping poll guard is tested" grep -q "overlapping timer tick while a poll is in flight is skipped" "$B/register.test.ts"
+assert "partial legacy migration failure is tested" grep -q "legacy notified map is kept when seeding a per-session key fails" "$B/register.test.ts"
+assert "cleanup skips unexpired pending leases" grep -q "cleanup skips an unexpired pending lease" "$B/register.test.ts"
 
 echo "reply-polish: a wide table is narrowed and wrapped, and becomes a list only when no column fits"
 R=$M/reply-polish/hooks

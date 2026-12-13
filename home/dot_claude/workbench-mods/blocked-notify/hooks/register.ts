@@ -1,16 +1,59 @@
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
 import { isWaiting, projectDir, resetFrom, wording } from './limit'
+import { isCasRejected, isCovered, isVersionedRead, parseEntry } from './store'
+import type { Entry } from './store'
 
 // A session that stops on a usage limit has stopped: no hook fires in it. So this mod sits in the owner's own session and
 // asks `claude agents --json` now and then. It runs from a timer, outside any hook chain, so it never holds up a turn.
 const POLL_MS = 60_000
+// Must exceed POLL_MS so an in-flight notification outlives at least one poll tick before its claim can expire.
+const CLAIM_TTL_MS = Math.round(POLL_MS * 1.5)
 const LIST_BUDGET_MS = 10_000
 const TAIL_BUDGET_MS = 3_000
 const TAIL_LINES = '20'
+const KEY_PREFIX = 'notified:'
+const LEGACY_KEY = 'notified'
 
 type Row = { id?: unknown; kind?: unknown; state?: unknown; name?: unknown; cwd?: unknown; sessionId?: unknown }
-type Notified = Record<string, string>
+type StoredRaw = { raw: unknown; version: number | undefined }
+type StoredEntry = { entry: Entry | undefined; version: number | undefined }
+
+const keyFor = (id: string): string => `${KEY_PREFIX}${id}`
+
+// Feature-detect Claude Code >= 2.1.333 versioned store CAS (`get(key, { isVersioned: true })` -> `{ value, version }`).
+// Older runtimes (<= 2.1.332) ignore the options argument and return the stored value directly, yielding `version: undefined`.
+const readRaw = async ($: Engine, key: string): Promise<StoredRaw> => {
+  const res: unknown = await $.store.get(key, ...([{ isVersioned: true }] as []))
+  if (isVersionedRead(res)) return { raw: res.value, version: res.version }
+  return { raw: res, version: undefined }
+}
+
+const readEntry = async ($: Engine, key: string): Promise<StoredEntry> => {
+  const { raw, version } = await readRaw($, key)
+  return { entry: parseEntry(raw), version }
+}
+
+const setKey = async ($: Engine, key: string, value: Entry, ifVersion: number | undefined): Promise<boolean> => {
+  if (ifVersion === undefined) {
+    await $.store.set(key, value)
+    return true
+  }
+  const res: unknown = await $.store.set(key, value, ...([{ ifVersion }] as []))
+  if (isCasRejected(res)) return false
+  // On Claude Code >= 2.1.333, `store.set` returns `{ isSet: true, version }`. If a <= 2.1.332 test host wraps `store.set`
+  // to return `undefined` while stubbing versioned `store.get`, verify the expected version transition via `readEntry`.
+  if (res === undefined) {
+    const after = await readEntry($, key)
+    return after.version === ifVersion + 1 && after.entry?.state === value.state && after.entry?.until === value.until
+  }
+  return true
+}
+
+const deleteKey = async ($: Engine, key: string, ifVersion: number | undefined): Promise<void> => {
+  if (ifVersion !== undefined) await $.store.delete(key, ...([{ ifVersion }] as []))
+  else await $.store.delete(key)
+}
 
 // The list of background sessions, or undefined when `claude` fails or answers something else: then nothing changes.
 const background = async ($: Engine): Promise<Row[] | undefined> => {
@@ -38,73 +81,149 @@ const transcriptTail = async ($: Engine, row: Row): Promise<string> => {
   }
 }
 
-const readNotified = async ($: Engine): Promise<Notified> => (((await $.store.get('notified')) ?? {}) as Notified)
-
-// Take back a claim that did not end in a notification. The store is read again just before the write, because another
-// window may have changed it meanwhile; there is no compare-and-set, so a write by another window landing between this
-// read and this write is still lost. A failure here only leaves the claim, and with it this one stop unannounced.
-const giveBack = async ($: Engine, id: string, state: string): Promise<void> => {
+// Migrate the legacy aggregate `notified` map into per-session keys so already-waiting sessions are not re-announced
+// on upgrade, then delete the legacy key only once every needed per-session key has been seeded.
+const migrateLegacy = async ($: Engine, keep: Set<string>): Promise<void> => {
   try {
-    const now = await readNotified($)
-    if (now[id] !== state) return
-    delete now[id]
-    await $.store.set('notified', now)
+    const { raw, version } = await readRaw($, LEGACY_KEY)
+    let allSeeded = true
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [id, state] of Object.entries(raw as Record<string, unknown>)) {
+        if (!keep.has(id) || typeof state !== 'string') continue
+        const key = keyFor(id)
+        try {
+          const existing = await readEntry($, key)
+          if (existing.entry === undefined) {
+            const ok = await setKey($, key, { state }, existing.version)
+            if (!ok) {
+              const after = await readEntry($, key)
+              if (after.entry === undefined) allSeeded = false
+            }
+          }
+        } catch {
+          allSeeded = false
+        }
+      }
+    }
+    if (allSeeded) await deleteKey($, LEGACY_KEY, version)
   } catch {
-    // Nothing more can be done from here.
+    // Migration will be retried on the next poll if the store failed.
   }
 }
 
-// What was announced: session id -> the state it was announced in. It lives in the store, which every window shares, so
-// two windows do not both announce. A session that is no longer waiting, or gone, drops out, so its next stop is announced.
+// Promote a pending claim to a confirmed record once the notification was sent. Only touches this session's own key,
+// and only if the same pending claim is still in place (guarded by `ifVersion` when the runtime supports store CAS).
+const confirm = async ($: Engine, key: string, state: string, until: number): Promise<void> => {
+  try {
+    const { entry: current, version } = await readEntry($, key)
+    if (current?.state !== state || current.until !== until) return
+    await setKey($, key, { state }, version)
+  } catch {
+    // The pending lease expires on its own; at worst one retry occurs (at-least-once delivery).
+  }
+}
+
+// Take back a pending claim that did not end in a notification. Because each session owns its own store key, deleting
+// one key never overwrites another session recorded concurrently. When the runtime supports store CAS, `ifVersion` also
+// prevents deleting a newer claim for the same session. If this store call fails, or the window closes before it runs,
+// the pending lease expires after CLAIM_TTL_MS and a later poll retries.
+const giveBack = async ($: Engine, key: string, state: string, until: number): Promise<void> => {
+  try {
+    const { entry: current, version } = await readEntry($, key)
+    if (current?.state !== state || current.until !== until) return
+    await deleteKey($, key, version)
+  } catch {
+    // The pending lease expires after CLAIM_TTL_MS, so a later poll retries.
+  }
+}
+
+// What was announced lives in the shared `$.store`, one key per session (`notified:<id>`), so windows do not clobber
+// each other's sessions and gone or active sessions are removed via `$.store.keys` / `$.store.delete`.
 //
-// The store has no compare-and-set, so two windows polling in the same instant could still both announce. To make that
-// instant as short as it can be, a new stop is written to the store first, before the slow work (reading the transcript,
-// sending the notification), and given back if nobody could be told.
-const poll = async ($: Engine): Promise<void> => {
+// A new stop is claimed with a short-lived pending lease (`until`) before the slow work (reading the transcript, sending
+// the notification), then confirmed on delivery or given back on failure. On Claude Code >= 2.1.333, versioned CAS
+// (`isVersioned` / `ifVersion`) makes claim, confirm, give-back and cleanup atomic per key; on <= 2.1.332 it falls back
+// cleanly to unversioned per-key operations with the same pending lease.
+const poll = async ($: Engine, guard: { active: boolean }): Promise<void> => {
+  if (guard.active) return
+  guard.active = true
   try {
     const rows = await background($)
     if (rows === undefined) return
-    const before = await readNotified($)
-    const claimed: Notified = {}
-    const fresh: { id: string; state: string; row: Row }[] = []
+    const keep = new Set<string>()
+    const waiting: { id: string; state: string; row: Row }[] = []
+
     for (const row of rows) {
       if (typeof row.id !== 'string') continue
       // A row we cannot read the state of says nothing: keep what we knew about it, so it is not announced again later.
       if (typeof row.state !== 'string') {
-        if (before[row.id] !== undefined) claimed[row.id] = before[row.id]
+        keep.add(row.id)
         continue
       }
       if (!isWaiting(row.state)) continue
-      if (before[row.id] === row.state) claimed[row.id] = row.state
-      else fresh.push({ id: row.id, state: row.state, row })
+      keep.add(row.id)
+      waiting.push({ id: row.id, state: row.state, row })
     }
-    for (const f of fresh) claimed[f.id] = f.state
-    if (JSON.stringify(before) !== JSON.stringify(claimed)) await $.store.set('notified', claimed)
 
-    for (const f of fresh) {
+    const keys = await $.store.keys()
+    if (keys.includes(LEGACY_KEY)) await migrateLegacy($, keep)
+
+    for (const key of keys) {
+      if (!key.startsWith(KEY_PREFIX)) continue
+      if (!keep.has(key.slice(KEY_PREFIX.length))) {
+        try {
+          const now = await $.clock.now()
+          const { entry, version } = await readEntry($, key)
+          // Do not delete an unexpired pending lease: a stale snapshot in this window must not wipe another window's live claim.
+          if (entry?.until !== undefined && now < entry.until) continue
+          await deleteKey($, key, version)
+        } catch {
+          // A failed cleanup (or CAS mismatch against a concurrent claim) will be revisited on the next poll.
+        }
+      }
+    }
+
+    for (const w of waiting) {
+      const key = keyFor(w.id)
+      let until: number
+      try {
+        const now = await $.clock.now()
+        const { entry: current, version } = await readEntry($, key)
+        if (isCovered(current, w.state, now)) continue
+        until = now + CLAIM_TTL_MS
+        if (!(await setKey($, key, { state: w.state, until }, version))) continue
+      } catch {
+        // A store error on one session must not hold up the sessions after it.
+        continue
+      }
+
       let sent = false
       try {
-        const name = typeof f.row.name === 'string' && f.row.name !== '' ? f.row.name : f.id
-        const text = wording(name, f.state, resetFrom(await transcriptTail($, f.row)))
+        const name = typeof w.row.name === 'string' && w.row.name !== '' ? w.row.name : w.id
+        const text = wording(name, w.state, resetFrom(await transcriptTail($, w.row)))
         sent = (await $.ui.notify(text, { title: 'Claude Code' })).isSent
       } catch {
         // A notifier that throws is the same as nobody to tell, and must not hold up the sessions after this one.
       }
       // Nobody to tell (no terminal, notifications off, a failure): give the claim back, so the next poll tries again.
-      if (!sent) await giveBack($, f.id, f.state)
+      if (sent) await confirm($, key, w.state, until)
+      else await giveBack($, key, w.state, until)
     }
   } catch {
     // A failed poll costs one minute: the next one looks again.
+  } finally {
+    guard.active = false
   }
 }
 
 export const register: Register = on => {
   let timer: { cancel: () => void } | undefined
+  const guard = { active: false }
   on('session.start', async ($, e, next) => {
     // Hot reload and resumed sessions fire it again; one timer is enough.
     if (timer === undefined) {
-      timer = $.clock.every(POLL_MS, () => void poll($))
-      $.clock.after(0, () => void poll($))
+      timer = $.clock.every(POLL_MS, () => void poll($, guard))
+      $.clock.after(0, () => void poll($, guard))
     }
     return next(e)
   })
