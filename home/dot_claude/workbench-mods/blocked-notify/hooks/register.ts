@@ -1,6 +1,8 @@
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
 import { isWaiting, projectDir, resetFrom, wording } from './limit'
+import { isCasRejected, isCovered, isVersionedRead, parseEntry } from './store'
+import type { Entry } from './store'
 
 // A session that stops on a usage limit has stopped: no hook fires in it. So this mod sits in the owner's own session and
 // asks `claude agents --json` now and then. It runs from a timer, outside any hook chain, so it never holds up a turn.
@@ -14,32 +16,10 @@ const KEY_PREFIX = 'notified:'
 const LEGACY_KEY = 'notified'
 
 type Row = { id?: unknown; kind?: unknown; state?: unknown; name?: unknown; cwd?: unknown; sessionId?: unknown }
-// Stored under `notified:<id>`. A pending claim carries `until` (a timestamp from `$.clock.now()`); once the notification
-// is delivered, `until` is cleared so the stop stays remembered until the session leaves that state or disappears.
-type Entry = { state: string; until?: number }
-type VersionedRead = { value: unknown; version: number }
 type StoredRaw = { raw: unknown; version: number | undefined }
 type StoredEntry = { entry: Entry | undefined; version: number | undefined }
 
 const keyFor = (id: string): string => `${KEY_PREFIX}${id}`
-
-const parseEntry = (raw: unknown): Entry | undefined => {
-  if (raw === null || typeof raw !== 'object') return undefined
-  const { state, until } = raw as { state?: unknown; until?: unknown }
-  if (typeof state !== 'string') return undefined
-  if (until !== undefined && (typeof until !== 'number' || !Number.isFinite(until))) return undefined
-  return until === undefined ? { state } : { state, until }
-}
-
-const isVersionedRead = (raw: unknown): raw is VersionedRead =>
-  raw !== null &&
-  typeof raw === 'object' &&
-  'version' in raw &&
-  typeof (raw as { version?: unknown }).version === 'number' &&
-  'value' in raw
-
-const isCovered = (entry: Entry | undefined, state: string, now: number): boolean =>
-  entry !== undefined && entry.state === state && (entry.until === undefined || now < entry.until)
 
 // Feature-detect Claude Code >= 2.1.333 versioned store CAS (`get(key, { isVersioned: true })` -> `{ value, version }`).
 // Older runtimes (<= 2.1.332) ignore the options argument and return the stored value directly, yielding `version: undefined`.
@@ -54,15 +34,20 @@ const readEntry = async ($: Engine, key: string): Promise<StoredEntry> => {
   return { entry: parseEntry(raw), version }
 }
 
-const isCasRejected = (res: unknown): boolean =>
-  res === false || (res !== null && typeof res === 'object' && (res as { ok?: unknown }).ok === false)
-
 const setKey = async ($: Engine, key: string, value: Entry, ifVersion: number | undefined): Promise<boolean> => {
-  const res: unknown =
-    ifVersion !== undefined
-      ? await $.store.set(key, value, ...([{ ifVersion }] as []))
-      : await $.store.set(key, value)
-  return !isCasRejected(res)
+  if (ifVersion === undefined) {
+    await $.store.set(key, value)
+    return true
+  }
+  const res: unknown = await $.store.set(key, value, ...([{ ifVersion }] as []))
+  if (isCasRejected(res)) return false
+  // On Claude Code >= 2.1.333, `store.set` returns `{ isSet: true, version }`. If a <= 2.1.332 test host wraps `store.set`
+  // to return `undefined` while stubbing versioned `store.get`, verify the expected version transition via `readEntry`.
+  if (res === undefined) {
+    const after = await readEntry($, key)
+    return after.version === ifVersion + 1 && after.entry?.state === value.state && after.entry?.until === value.until
+  }
+  return true
 }
 
 const deleteKey = async ($: Engine, key: string, ifVersion: number | undefined): Promise<void> => {
@@ -97,23 +82,30 @@ const transcriptTail = async ($: Engine, row: Row): Promise<string> => {
 }
 
 // Migrate the legacy aggregate `notified` map into per-session keys so already-waiting sessions are not re-announced
-// on upgrade, then delete the legacy key so it is never orphaned.
+// on upgrade, then delete the legacy key only once every needed per-session key has been seeded.
 const migrateLegacy = async ($: Engine, keep: Set<string>): Promise<void> => {
   try {
     const { raw, version } = await readRaw($, LEGACY_KEY)
+    let allSeeded = true
     if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
       for (const [id, state] of Object.entries(raw as Record<string, unknown>)) {
         if (!keep.has(id) || typeof state !== 'string') continue
         const key = keyFor(id)
         try {
           const existing = await readEntry($, key)
-          if (existing.entry === undefined) await setKey($, key, { state }, existing.version)
+          if (existing.entry === undefined) {
+            const ok = await setKey($, key, { state }, existing.version)
+            if (!ok) {
+              const after = await readEntry($, key)
+              if (after.entry === undefined) allSeeded = false
+            }
+          }
         } catch {
-          // Another window may have raced to seed this key; ignore and continue.
+          allSeeded = false
         }
       }
     }
-    await deleteKey($, LEGACY_KEY, version)
+    if (allSeeded) await deleteKey($, LEGACY_KEY, version)
   } catch {
     // Migration will be retried on the next poll if the store failed.
   }
@@ -180,7 +172,10 @@ const poll = async ($: Engine, guard: { active: boolean }): Promise<void> => {
       if (!key.startsWith(KEY_PREFIX)) continue
       if (!keep.has(key.slice(KEY_PREFIX.length))) {
         try {
-          const { version } = await readRaw($, key)
+          const now = await $.clock.now()
+          const { entry, version } = await readEntry($, key)
+          // Do not delete an unexpired pending lease: a stale snapshot in this window must not wipe another window's live claim.
+          if (entry?.until !== undefined && now < entry.until) continue
           await deleteKey($, key, version)
         } catch {
           // A failed cleanup (or CAS mismatch against a concurrent claim) will be revisited on the next poll.
@@ -188,34 +183,31 @@ const poll = async ($: Engine, guard: { active: boolean }): Promise<void> => {
       }
     }
 
-    const fresh: { id: string; state: string; row: Row; key: string; until: number }[] = []
     for (const w of waiting) {
       const key = keyFor(w.id)
+      let until: number
       try {
         const now = await $.clock.now()
         const { entry: current, version } = await readEntry($, key)
         if (isCovered(current, w.state, now)) continue
-        const until = now + CLAIM_TTL_MS
-        if (await setKey($, key, { state: w.state, until }, version)) {
-          fresh.push({ ...w, key, until })
-        }
+        until = now + CLAIM_TTL_MS
+        if (!(await setKey($, key, { state: w.state, until }, version))) continue
       } catch {
-        // A store error or CAS conflict on one session must not drop notifications for sessions already claimed.
+        // A store error on one session must not hold up the sessions after it.
+        continue
       }
-    }
 
-    for (const f of fresh) {
       let sent = false
       try {
-        const name = typeof f.row.name === 'string' && f.row.name !== '' ? f.row.name : f.id
-        const text = wording(name, f.state, resetFrom(await transcriptTail($, f.row)))
+        const name = typeof w.row.name === 'string' && w.row.name !== '' ? w.row.name : w.id
+        const text = wording(name, w.state, resetFrom(await transcriptTail($, w.row)))
         sent = (await $.ui.notify(text, { title: 'Claude Code' })).isSent
       } catch {
         // A notifier that throws is the same as nobody to tell, and must not hold up the sessions after this one.
       }
       // Nobody to tell (no terminal, notifications off, a failure): give the claim back, so the next poll tries again.
-      if (sent) await confirm($, f.key, f.state, f.until)
-      else await giveBack($, f.key, f.state, f.until)
+      if (sent) await confirm($, key, w.state, until)
+      else await giveBack($, key, w.state, until)
     }
   } catch {
     // A failed poll costs one minute: the next one looks again.

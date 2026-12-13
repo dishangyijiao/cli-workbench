@@ -57,8 +57,10 @@ const world = (on: On, w: World) => {
       if (w.versioned) {
         const expected = (e as { ifVersion?: number }).ifVersion ?? lastReadVersion[e.key]
         const current = versions[e.key] ?? 0
-        if (expected !== undefined && expected !== current) throw new Error('CAS version mismatch')
+        if (expected !== undefined && expected !== current) return { value: { isSet: false, version: current } }
         versions[e.key] = current + 1
+        store[e.key] = structuredClone(e.value)
+        return { value: { isSet: true, version: versions[e.key] } }
       }
       store[e.key] = structuredClone(e.value)
       return { value: undefined }
@@ -68,8 +70,10 @@ const world = (on: On, w: World) => {
       if (w.versioned) {
         const expected = (e as { ifVersion?: number }).ifVersion ?? lastReadVersion[e.key]
         const current = versions[e.key] ?? 0
-        if (expected !== undefined && expected !== current) throw new Error('CAS version mismatch')
+        if (expected !== undefined && expected !== current) return { value: { isDeleted: false } }
         versions[e.key] = current + 1
+        delete store[e.key]
+        return { value: { isDeleted: true } }
       }
       delete store[e.key]
       return { value: undefined }
@@ -426,7 +430,7 @@ test('versioned CAS store rejects a concurrent claim conflict and skips duplicat
       // Simulate another window winning the claim between this window's get(version=0) and set(ifVersion=0).
       if (!raced && key === 'notified:a1') {
         raced = true
-        store['notified:a1'] = { state: 'blocked', until: 90_000 }
+        store['notified:a1'] = { state: 'blocked', until: 95_000 }
         versions['notified:a1'] = 1
       }
     },
@@ -435,57 +439,92 @@ test('versioned CAS store rejects a concurrent claim conflict and skips duplicat
   await start($, seen.clock)
 
   expect(seen.notes).toEqual([])
-  expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 90_000 })
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 95_000 })
 })
 
 test('versioned CAS store prevents confirm from clobbering a newer claim for the same session', async ($, on) => {
-  let overwritten = false
-  let sharedStore: Record<string, unknown> = {}
-  let sharedVersions: Record<string, number> = {}
+  let raced = false
   const seen = world(on, {
     rows: () => [bg('a1', 'blocked', 'job')],
     versioned: true,
     sent: () => true,
-    onStoreGet: (_key, store, versions) => {
-      sharedStore = store
-      sharedVersions = versions
-    },
-    whileSending: async () => {
-      if (overwritten) return
-      overwritten = true
-      sharedStore['notified:a1'] = { state: 'blocked', until: 120_000 }
-      sharedVersions['notified:a1'] = (sharedVersions['notified:a1'] ?? 0) + 1
+    onStoreGet: (key, store, versions) => {
+      // Right after confirm reads our pending claim (with matching state & until), another window bumps the version
+      // and writes a newer claim, so confirm reaches store.set with a stale ifVersion and gets { isSet: false }.
+      if (!raced && seen.notes.length === 1 && key === 'notified:a1') {
+        raced = true
+        store['notified:a1'] = { state: 'blocked', until: 120_000 }
+        versions['notified:a1'] = (versions['notified:a1'] ?? 0) + 1
+      }
     },
   })
 
   await start($, seen.clock)
 
+  expect(raced).toBe(true)
   expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 120_000 })
 })
 
 test('versioned CAS store prevents giveBack from clobbering a newer claim for the same session', async ($, on) => {
-  let overwritten = false
-  let sharedStore: Record<string, unknown> = {}
-  let sharedVersions: Record<string, number> = {}
+  let raced = false
   const seen = world(on, {
     rows: () => [bg('a1', 'blocked', 'job')],
     versioned: true,
     sent: () => false,
-    onStoreGet: (_key, store, versions) => {
-      sharedStore = store
-      sharedVersions = versions
-    },
-    whileSending: async () => {
-      if (overwritten) return
-      overwritten = true
-      sharedStore['notified:a1'] = { state: 'blocked', until: 120_000 }
-      sharedVersions['notified:a1'] = (sharedVersions['notified:a1'] ?? 0) + 1
+    onStoreGet: (key, store, versions) => {
+      // Right after giveBack reads our pending claim (with matching state & until), another window bumps the version
+      // and writes a newer claim, so giveBack reaches store.delete with a stale ifVersion and gets { isDeleted: false }.
+      if (!raced && seen.notes.length === 1 && key === 'notified:a1') {
+        raced = true
+        store['notified:a1'] = { state: 'blocked', until: 120_000 }
+        versions['notified:a1'] = (versions['notified:a1'] ?? 0) + 1
+      }
     },
   })
 
   await start($, seen.clock)
 
+  expect(raced).toBe(true)
   expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 120_000 })
+})
+
+test('legacy notified map is kept when seeding a per-session key fails, and deleted once migration succeeds', async ($, on) => {
+  let failSeed = true
+  const seen = world(on, {
+    rows: () => [bg('a1', 'blocked', 'one'), bg('b2', 'blocked', 'two')],
+    store: { notified: { a1: 'blocked', b2: 'blocked' } },
+    failStoreSet: key => failSeed && key === 'notified:b2',
+  })
+
+  await start($, seen.clock)
+  // a1 seeded, b2 failed to seed -> legacy key must stay so b2 is not lost on the next poll.
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked' })
+  expect(seen.store['notified:b2']).toBeUndefined()
+  expect(seen.store.notified).toEqual({ a1: 'blocked', b2: 'blocked' })
+  expect(seen.notes).toEqual([])
+
+  failSeed = false
+  await seen.clock.advance(POLL_MS)
+  expect(seen.store['notified:b2']).toEqual({ state: 'blocked' })
+  expect(seen.store.notified).toBeUndefined()
+  expect(seen.notes).toEqual([])
+})
+
+test('cleanup skips an unexpired pending lease left by another window and removes it once expired', async ($, on) => {
+  const seen = world(on, {
+    rows: () => [],
+    store: { 'notified:a1': { state: 'blocked', until: 90_000 } },
+    onStoreGet: () => {},
+  })
+
+  await start($, seen.clock)
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 90_000 })
+
+  await seen.clock.advance(POLL_MS)
+  expect(seen.store['notified:a1']).toEqual({ state: 'blocked', until: 90_000 })
+
+  await seen.clock.advance(POLL_MS)
+  expect(seen.store['notified:a1']).toBeUndefined()
 })
 
 test('pending lease boundary: now === until - 1 stays covered, now === until expires and retries', async ($, on) => {

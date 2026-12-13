@@ -72,6 +72,8 @@ assert "versioned CAS store conflict handling is tested" grep -q "versioned CAS 
 assert "exact lease expiry boundary is tested" grep -q "pending lease boundary" "$B/register.test.ts"
 assert "malformed store entries are tested" grep -q "malformed store entries" "$B/register.test.ts"
 assert "overlapping poll guard is tested" grep -q "overlapping timer tick while a poll is in flight is skipped" "$B/register.test.ts"
+assert "partial legacy migration failure is tested" grep -q "legacy notified map is kept when seeding a per-session key fails" "$B/register.test.ts"
+assert "cleanup skips unexpired pending leases" grep -q "cleanup skips an unexpired pending lease" "$B/register.test.ts"
 
 echo "reply-polish: a wide table is narrowed and wrapped, and becomes a list only when no column fits"
 R=$M/reply-polish/hooks
